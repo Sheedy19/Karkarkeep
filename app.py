@@ -1,4 +1,5 @@
 """Karikeep: paste a link, watch or listen in the browser. Uses yt-dlp + ffmpeg."""
+import hashlib
 import hmac
 import os
 import shutil
@@ -9,7 +10,7 @@ import uuid
 from urllib.parse import urlparse
 
 import yt_dlp
-from flask import Flask, Response, abort, jsonify, request, send_file
+from flask import Flask, abort, jsonify, request, send_file, session
 
 app = Flask(__name__, static_folder=None)
 CACHE = tempfile.mkdtemp(prefix="karikeep_")
@@ -22,18 +23,40 @@ jobs = {}
 lock = threading.Lock()
 
 
+PASSWORD = os.environ.get("KARIKEEP_PASSWORD", "")
+app.secret_key = hashlib.sha256(("karikeep:" + PASSWORD).encode()).digest()
+app.config.update(SESSION_COOKIE_SAMESITE="Lax", SESSION_COOKIE_SECURE=bool(os.environ.get("RENDER")))
+fails = []
+
+
+def logged_in():
+    return not PASSWORD or session.get("ok") is True
+
+
 @app.before_request
 def require_password():
-    """Keeps strangers out when the site is online."""
-    password = os.environ.get("KARIKEEP_PASSWORD")
-    if not password:
-        if os.environ.get("KARIKEEP_HOSTED"):
-            return Response("Set KARIKEEP_PASSWORD in your host's settings.", 503)
-        return None
-    auth = request.authorization
-    if auth and hmac.compare_digest((auth.password or "").encode(), password.encode()):
-        return None
-    return Response("Password needed.", 401, {"WWW-Authenticate": 'Basic realm="Karikeep"'})
+    if request.path.startswith(("/api/jobs", "/media/")) and not logged_in():
+        return jsonify(error="Please enter the password."), 401
+
+
+@app.get("/api/me")
+def me():
+    return jsonify(ok=logged_in())
+
+
+@app.post("/api/login")
+def login():
+    now = time.time()
+    fails[:] = [t for t in fails if now - t < 300]
+    if len(fails) >= 10:
+        return jsonify(error="Too many tries. Wait 5 minutes."), 429
+    given = str((request.get_json(silent=True) or {}).get("password", ""))
+    if not hmac.compare_digest(given.encode(), PASSWORD.encode()):
+        fails.append(now)
+        return jsonify(error="Wrong password."), 401
+    session.permanent = True
+    session["ok"] = True
+    return jsonify(ok=True)
 
 
 def clean_url(raw):
@@ -66,19 +89,11 @@ def ydl_opts(**extra):
 
 def friendly(err):
     msg = str(err).replace("ERROR: ", "")
+    if "not a bot" in msg.lower():
+        return "The site is blocking this server. Try another site, or run Karikeep at home."
     if any(w in msg.lower() for w in ("login", "log in", "cookies", "private", "sign in")):
         return "This post is private or the site wants a login. See 'Cookies' in the README."
     return msg[:300]
-
-
-def resolutions(info):
-    """One entry per height. Label uses the short side, so vertical videos read right."""
-    found = {}
-    for f in info.get("formats") or [info]:
-        h, w = f.get("height"), f.get("width")
-        if h and f.get("vcodec") != "none":
-            found[h] = f"{min(h, w or h)}p"
-    return [{"height": h, "label": found[h]} for h in sorted(found, reverse=True)]
 
 
 @app.get("/")
@@ -86,23 +101,7 @@ def home():
     return send_file(os.path.join(app.root_path, "index.html"))
 
 
-@app.post("/api/info")
-def info():
-    try:
-        url = clean_url((request.get_json(silent=True) or {}).get("url"))
-        with yt_dlp.YoutubeDL(ydl_opts()) as ydl:
-            data = ydl.extract_info(url, download=False)
-    except Exception as e:
-        return jsonify(error=friendly(e)), 400
-    if data.get("_type") == "playlist":
-        return jsonify(error="Paste a single video link, not a playlist or profile."), 400
-    if data.get("is_live") or (data.get("duration") or 0) > MAX_SECONDS:
-        return jsonify(error="Live streams and videos over 1 hour aren't supported."), 400
-    return jsonify(title=data.get("title") or "Untitled", thumbnail=data.get("thumbnail"),
-                   duration=data.get("duration"), resolutions=resolutions(data))
-
-
-def run_job(job_id, url, kind, height):
+def run_job(job_id, url, kind, quality):
     job = jobs[job_id]
     folder = os.path.join(CACHE, job_id)
     os.makedirs(folder)
@@ -112,30 +111,33 @@ def run_job(job_id, url, kind, height):
         if d["status"] == "downloading" and total:
             job["progress"] = int(d["downloaded_bytes"] * 100 / total)
 
-    def limit(data, *, incomplete):
-        if data.get("is_live") or (data.get("duration") or 0) > MAX_SECONDS:
-            return "too long"
-        return None
-
-    opts = ydl_opts(outtmpl=os.path.join(folder, "media.%(ext)s"), progress_hooks=[hook],
-                    match_filter=limit)
+    opts = ydl_opts(outtmpl=os.path.join(folder, "media.%(ext)s"), progress_hooks=[hook])
     if kind == "mp3":
         opts["format"] = "ba/b"
         opts["postprocessors"] = [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3",
                                    "preferredquality": "192"}]
     else:
-        pick = f"[height={height}]" if height else ""
-        opts["format"] = f"bv*{pick}+ba/b{pick}/bv*{pick}"
-        opts["format_sort"] = ["res", "vcodec:h264", "acodec:aac"]
+        opts["format"] = "bv*+ba/b"
+        # "res" is the short side, so this also works for vertical videos
+        res = f"res:{quality}" if quality else "res"
+        opts["format_sort"] = [res, "vcodec:h264", "acodec:aac"]
         opts["merge_output_format"] = "mp4"
         opts["postprocessors"] = [{"key": "FFmpegVideoRemuxer", "preferedformat": "mp4"}]
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
-            ydl.download([url])
+            data = ydl.extract_info(url, download=False)
+            if data.get("_type") == "playlist":
+                raise ValueError("Paste a single video link, not a playlist or profile.")
+            if data.get("is_live") or (data.get("duration") or 0) > MAX_SECONDS:
+                raise ValueError("Live streams and videos over 1 hour aren't supported.")
+            done = ydl.process_ie_result(data, download=True)
         path = os.path.join(folder, "media." + kind)
         if not os.path.exists(path):
-            raise RuntimeError("No playable file was made. Try another resolution.")
-        job.update(status="done", progress=100, path=path)
+            raise RuntimeError("No playable file was made. Try another quality.")
+        sides = [s for s in (done.get("width"), done.get("height")) if s]
+        got = f"{min(sides)}p" if kind == "mp4" and sides else ""
+        job.update(status="done", progress=100, path=path, got=got,
+                   title=done.get("title") or "Untitled")
     except Exception as e:
         job.update(status="error", error=friendly(e))
     job["time"] = time.time()
@@ -149,7 +151,7 @@ def create_job():
         kind = body.get("kind")
         if kind not in ("mp3", "mp4"):
             raise ValueError("Choose MP3 or MP4.")
-        height = int(body.get("height") or 0)
+        quality = {"480p": 480, "720p": 720, "1080p": 1080}.get(body.get("quality"), 0)
     except (ValueError, TypeError) as e:
         return jsonify(error=str(e)), 400
     with lock:
@@ -158,14 +160,14 @@ def create_job():
             return jsonify(error="Karikeep is busy. Try again in a moment."), 429
         job_id = uuid.uuid4().hex
         jobs[job_id] = {"status": "working", "progress": 0, "kind": kind, "time": time.time()}
-    threading.Thread(target=run_job, args=(job_id, url, kind, height), daemon=True).start()
+    threading.Thread(target=run_job, args=(job_id, url, kind, quality), daemon=True).start()
     return jsonify(id=job_id)
 
 
 @app.get("/api/jobs/<job_id>")
 def job_status(job_id):
     job = jobs.get(job_id) or abort(404)
-    return jsonify({k: job.get(k) for k in ("status", "progress", "kind", "error")})
+    return jsonify({k: job.get(k) for k in ("status", "progress", "kind", "error", "title", "got")})
 
 
 @app.get("/media/<job_id>")
