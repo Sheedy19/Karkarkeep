@@ -19,6 +19,7 @@ nav{position:fixed;bottom:0;left:0;right:0;display:flex;background:#fff;border-t
 nav button{flex:1;border:0;box-shadow:none;min-height:64px;font-size:20px}
 video,audio{width:100%;border:4px solid #5A1846;background:#3B0F2E}video{max-height:60vh}
 #title{overflow-wrap:anywhere}
+#dl{display:inline-block;padding:14px 10px;background:#C81E5B;color:#fff;border:3px solid #5A1846;box-shadow:4px 4px 0 #E0447C;text-decoration:none;font-size:20px;min-height:52px;line-height:22px}
 </style></head><body>
 <main id="login" hidden>
 <h1>Karikeep</h1>
@@ -49,6 +50,7 @@ video,audio{width:100%;border:4px solid #5A1846;background:#3B0F2E}video{max-hei
 <button id="back">Back to Kept files</button>
 <div id="screen"></div>
 <p id="title"></p>
+<a id="dl" download hidden>⬇ Download</a>
 <p id="pmsg" role="status"></p>
 <div>Put in folder</div><div class="row" id="putin"></div>
 <button id="remove">Remove from Kept</button>
@@ -72,7 +74,7 @@ function chips(id,list,on,pick){$(id).replaceChildren(...list.map(l=>{const b=do
 function show(v){
   for(const m of ['login','home','kept','player'])$(m).hidden=m!==v;
   document.querySelector('nav').hidden=v==='login';
-  if(v!=='player'){run++;$('screen').replaceChildren()}
+  if(v!=='player'){run++;$('screen').replaceChildren();$('dl').hidden=true}
   $('tHome').setAttribute('aria-pressed',v==='home');$('tKept').setAttribute('aria-pressed',v==='kept'||v==='player');scrollTo(0,0)
 }
 function draw(){
@@ -110,6 +112,10 @@ function play(i){
   m.oncontextmenu=e=>e.preventDefault();
   $('screen').replaceChildren(m);
   $('title').textContent=i.title;
+  const dl=$('dl');
+  dl.href='/media/'+i.job;
+  dl.download=(i.title||'kept').replace(/[\\/:*?"<>|]+/g,'').slice(0,80)+(i.format==='MP3'?'.mp3':'.mp4');
+  dl.hidden=false;
   $('pmsg').textContent=i.got?'Playing in '+i.got:'';
 }
 async function open_(i){
